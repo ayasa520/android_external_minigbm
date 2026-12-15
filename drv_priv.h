@@ -106,7 +106,7 @@ struct backend {
 	/* A shared handle can be imported with incompatible CPU views. */
 	bool (*bo_can_share_mapping)(const struct bo *bo, const struct vma *vma);
 	/* Explicit flush/reread between a synchronizing map and unmap. */
-	int (*bo_sync_mapped)(struct vma *vma);
+	int (*bo_sync_mapped)(struct vma *vma, uint32_t direction);
 };
 
 // clang-format off

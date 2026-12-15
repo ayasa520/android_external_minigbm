@@ -45,10 +45,9 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data);
 
 int gbm_mesa_bo_release(struct bo *bo);
 
-uint32_t gbm_mesa_bo_get_map_stride(struct bo *bo);
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, size_t plane, uint32_t map_flags);
 int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma);
-int gbm_mesa_bo_sync_mapped(struct vma *vma);
+int gbm_mesa_bo_sync_mapped(struct vma *vma, uint32_t direction);
 
 bool gbm_mesa_bo_can_share_mapping(const struct bo *bo, const struct vma *vma);
 

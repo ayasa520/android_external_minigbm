@@ -140,6 +140,7 @@ struct GbmMesaDriver {
 	}
 
 	struct gbm_ops *wrapper = nullptr;
+	const struct gbm_cpu_ops *cpu = nullptr;
 	struct gbm_device *gbm_dev = nullptr;
 	void *dl_handle = nullptr;
 
@@ -152,7 +153,7 @@ struct GbmMesaDriverPriv {
 };
 
 // The allocator can receive several Binder requests at once. The Mesa wrapper
-// caches modifiers process-wide and its stride probe maps and unmaps through
+// caches modifiers process-wide and its transfers map and unmap through
 // the GBM device's shared DRI context. Serialize calls which initialize that
 // state or issue work on the mapping context. The lock is released before
 // clients access mapped pixels; buffer ownership is still managed by gralloc.
@@ -277,6 +278,10 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 		return nullptr;
 	}
 
+	// Older wrappers can still allocate and import directly mappable buffers.
+	gbm_mesa_drv->cpu = static_cast<const struct gbm_cpu_ops *>(
+	    dlsym(gbm_mesa_drv->dl_handle, "gbm_mesa_cpu_ops"));
+
 	gbm_mesa_drv->gbm_dev =
 	    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
 	if (!gbm_mesa_drv->gbm_dev) {
@@ -306,8 +311,8 @@ struct GbmMesaView {
 };
 
 // Each CPU-visible import gets its own GBM image. The common mapping cache
-// can reuse a VMA for another import of the same dma-buf, so the image that
-// created the Mesa map cookie must live until that VMA is unmapped.
+// can reuse a VMA for another import of the same dma-buf. Keep the original
+// image for transfers even if that import is released before the final unmap.
 struct GbmMesaImage {
 	GbmMesaImage(const std::shared_ptr<GbmMesaDriver> &driver, struct gbm_bo *object,
 		     const GbmMesaView &layout, uint64_t mod)
@@ -329,13 +334,12 @@ struct GbmMesaImage {
 
 struct GbmMesaMapping {
 	std::shared_ptr<GbmMesaImage> image;
-	void *cookie = nullptr;
 	UniqueFd direct_fd{};
+	int access_error = 0;
 };
 
 struct GbmMesaBoPriv {
 	std::shared_ptr<GbmMesaImage> image;
-	uint32_t map_stride = 0;
 	UniqueFd fds[DRV_MAX_PLANES];
 };
 
@@ -430,27 +434,26 @@ static int backing_view(const GbmMesaDriver &drv, struct bo *bo,
 	const bool logical = format == DRM_FORMAT_YVU420_ANDROID ||
 			     !drv.wrapper->get_gbm_format(format);
 	*view = {width, height, format, logical, logical || (format == DRM_FORMAT_R8 && height == 1)};
+	if (!width || !height || width > INT32_MAX / drv_bytes_per_pixel_from_format(format, 0) ||
+	    height > INT32_MAX)
+		return -EINVAL;
 	if (!view->packed) {
-		if (!data || format != DRM_FORMAT_R8)
+		if (!data)
+			return 0;
+		const uint32_t row = drv_stride_from_format(format, width, 0);
+		const uint64_t pitch = data->strides[0];
+		if (pitch < row || pitch > INT32_MAX)
+			return -EINVAL;
+		if (format != DRM_FORMAT_R8 && data->format_modifier != DRM_FORMAT_MOD_LINEAR)
 			return 0;
 		size_t size;
 		int err = dma_buf_size(data->fds[0], &size);
 		if (err)
 			return err;
-		const uint64_t pitch = data->strides[0];
-		if (!width || !height || height > INT32_MAX || pitch < width || pitch > INT32_MAX ||
-		    data->offsets[0] + (height - 1) * pitch + width > size)
+		if (data->offsets[0] + (height - 1) * pitch + row > size)
 			return -EINVAL;
-
-		// Cover the complete storage row when possible. Even older wrappers
-		// then enforce an exact pitch for a multi-row R8 mapping.
-		if (height * pitch <= size)
-			view->width = pitch;
 		return 0;
 	}
-	if (!width || !height || width > INT32_MAX / drv_bytes_per_pixel_from_format(format, 0) ||
-	    height > INT32_MAX)
-		return -EINVAL;
 
 	uint64_t bytes = width;
 	size_t capacity = UINT32_MAX;
@@ -508,8 +511,8 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 		.drm_format = view.format,
 		.use_scanout = (use_flags & BO_USE_SCANOUT) != 0,
 		.force_linear = view.packed || (use_flags & BO_USE_SW_MASK) != 0,
-		// Both Android plane layouts and native R8 use the storage pitch.
-		.needs_map_stride = view.format != DRM_FORMAT_R8 && (use_flags & BO_USE_SW_MASK),
+		// Both direct maps and staged transfers expose the storage pitch.
+		.needs_map_stride = false,
 	};
 
 	err = wr->alloc(&alloc_args);
@@ -527,23 +530,28 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 		return err;
 	}
 
+	auto priv = std::make_unique<GbmMesaBoPriv>();
+	priv->fds[0] = UniqueFd(alloc_args.out_fd);
+
 	// Packed logical planes are contiguous across physical R8 rows. Padding
 	// between those rows cannot be represented by the Android plane layout.
-	if (view.packed &&
-	    (alloc_args.out_stride < view.width || (view.height > 1 && alloc_args.out_stride != view.width))) {
-		close(alloc_args.out_fd);
+	if (view.packed && (alloc_args.out_stride < view.width ||
+			    (view.height > 1 && alloc_args.out_stride != view.width))) {
 		drv_loge("Unexpected packed R8 pitch %u (expected %u)", alloc_args.out_stride,
 			 view.width);
 		return -EINVAL;
 	}
-	if (!view.has_logical_planes)
-		drv_bo_from_format(bo, alloc_args.out_stride, alloc_args.height, format);
+	if (!view.has_logical_planes) {
+		// A one-row R8, Y8 or BLOB may span many physical R8 rows.
+		// Report a single stride covering that entire logical row.
+		const uint64_t bytes = uint64_t(alloc_args.out_stride) * view.height;
+		if (bytes > UINT32_MAX)
+			return -EOVERFLOW;
+		const uint32_t stride = view.packed ? uint32_t(bytes) : alloc_args.out_stride;
+		drv_bo_from_format(bo, stride, height, format);
+	}
 
-	drv_logv("Allocated: %dx%d, stride: %d, map_stride: %d", width, height,
-		 alloc_args.out_stride, alloc_args.out_map_stride);
-
-	auto priv = std::make_unique<GbmMesaBoPriv>();
-	priv->fds[0] = UniqueFd(alloc_args.out_fd);
+	drv_logv("Allocated: %dx%d, stride: %d", width, height, alloc_args.out_stride);
 
 	// AllocationSize includes the last R8 row's padding and any further
 	// driver alignment. Keep the logical per-plane sizes unchanged.
@@ -561,7 +569,6 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 			return -errno;
 	}
 
-	priv->map_stride = alloc_args.out_map_stride;
 	bo->meta.format_modifier = alloc_args.out_modifier;
 
 	err = gbm_mesa_inode_to_handle(bo, *priv, false);
@@ -610,7 +617,13 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 				 data->format, view.format, view.width, view.height, pitch);
 			return -EINVAL;
 		}
-		priv->image = std::make_shared<GbmMesaImage>(drv, image, view, data->format_modifier);
+		// An implicit modifier alone says nothing about tiling. In particular,
+		// a BLOB can use an in-place map if Mesa confirms the packed layout.
+		uint64_t modifier = data->format_modifier;
+		if (view.packed && modifier == DRM_FORMAT_MOD_INVALID && drv->cpu &&
+		    drv->cpu->is_linear(image, pitch))
+			modifier = DRM_FORMAT_MOD_LINEAR;
+		priv->image = std::make_shared<GbmMesaImage>(drv, image, view, modifier);
 	}
 
 	bo->priv = priv.release();
@@ -632,15 +645,11 @@ int gbm_mesa_bo_get_plane_fd(struct bo *bo, size_t plane)
 	return dup(((GbmMesaBoPriv *)bo->priv)->fds[plane].Get());
 }
 
-// Packed views start at byte zero. The wrapper cannot describe a nonzero
-// native offset or guarantee the pitch of a partial R8 row on older images.
-static bool can_map_via_mesa(const struct bo *bo, const GbmMesaView &view)
+// Packed views cover the whole byte range from zero. A native view with
+// a leading offset needs a direct mapping and a validated R8 span.
+static bool can_map(const struct bo *bo, const GbmMesaView &view, bool direct)
 {
-	if (view.packed)
-		return true;
-	if (bo->meta.offsets[0])
-		return false;
-	return view.format != DRM_FORMAT_R8 || view.width == bo->meta.strides[0];
+	return view.packed || !bo->meta.offsets[0] || (direct && view.format == DRM_FORMAT_R8);
 }
 
 bool gbm_mesa_bo_can_share_mapping(const struct bo *bo, const struct vma *vma)
@@ -649,10 +658,12 @@ bool gbm_mesa_bo_can_share_mapping(const struct bo *bo, const struct vma *vma)
 	const auto &mapping = *static_cast<const GbmMesaMapping *>(vma->priv);
 	const auto &mapped = *mapping.image;
 	// An alias must satisfy the same constraints as a fresh map.
-	return image && (mapping.direct_fd || can_map_via_mesa(bo, image->view)) &&
+	return image && !mapping.access_error &&
+	       can_map(bo, image->view, bool(mapping.direct_fd)) &&
 	       image->modifier == mapped.modifier && image->view.format == mapped.view.format &&
 	       image->view.packed == mapped.view.packed && image->view.width == mapped.view.width &&
-	       image->view.height == mapped.view.height && bo->meta.strides[0] == vma->map_strides[0];
+	       image->view.height == mapped.view.height &&
+	       bo->meta.strides[0] == vma->map_strides[0];
 }
 
 static int sync_dma_buf(int fd, uint32_t flags, uint64_t phase)
@@ -669,29 +680,8 @@ static int sync_dma_buf(int fd, uint32_t flags, uint64_t phase)
 	return ret ? -errno : 0;
 }
 
-int gbm_mesa_bo_sync_mapped(struct vma *vma)
+static int begin_cpu_access(int fd, uint32_t flags)
 {
-	const auto &mapping = *static_cast<const GbmMesaMapping *>(vma->priv);
-	if (!mapping.direct_fd)
-		return 0;
-
-	// Flush and reread leave the pointer valid for continued CPU access.
-	const int fd = mapping.direct_fd.Get();
-	int ret = sync_dma_buf(fd, vma->map_flags, DMA_BUF_SYNC_END);
-	return ret ? ret : sync_dma_buf(fd, vma->map_flags, DMA_BUF_SYNC_START);
-}
-
-// A linear R8 plane can be mapped in place even when Mesa stages it with
-// longer rows. Keep the dma-buf open until the last alias ends CPU access.
-static void *map_linear_r8(int fd, size_t length, uint32_t flags, GbmMesaMapping *mapping)
-{
-	UniqueFd owned(fcntl(fd, F_DUPFD_CLOEXEC, 0));
-	if (!owned)
-		return MAP_FAILED;
-	void *addr = mmap(nullptr, length, drv_get_prot(flags), MAP_SHARED, fd, 0);
-	if (addr == MAP_FAILED)
-		return MAP_FAILED;
-
 	struct pollfd pfd = {};
 	pfd.fd = fd;
 	pfd.events = (flags & BO_MAP_WRITE) ? POLLOUT : POLLIN;
@@ -699,62 +689,143 @@ static void *map_linear_r8(int fd, size_t length, uint32_t flags, GbmMesaMapping
 	do {
 		ret = poll(&pfd, 1, -1);
 	} while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-	if (ret <= 0 || !(pfd.events & pfd.revents) || sync_dma_buf(fd, flags, DMA_BUF_SYNC_START)) {
-		munmap(addr, length);
-		return MAP_FAILED;
+	if (ret < 0)
+		return -errno;
+	if (!(pfd.revents & pfd.events) || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+		return -EIO;
+	return sync_dma_buf(fd, flags, DMA_BUF_SYNC_START);
+}
+
+static void *map_linear(const GbmMesaImage &image, int fd, size_t length, uint32_t flags)
+{
+	const int prot = drv_get_prot(flags);
+	void *addr = mmap(nullptr, length, prot, MAP_SHARED, fd, 0);
+	if (addr != MAP_FAILED || errno != EINVAL)
+		return addr;
+
+	// Some msm exporters reject mmap until the first GBM map. Map the
+	// smallest region once, without using its address or assuming a pitch.
+	void *probe = nullptr, *cookie = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+		image.drv->wrapper->map(image.bo, 1, 1, &probe, &cookie);
+		if (!probe || probe == MAP_FAILED)
+			return MAP_FAILED;
+		image.drv->wrapper->unmap(image.bo, cookie);
 	}
-	mapping->direct_fd = std::move(owned);
-	return addr;
+	return mmap(nullptr, length, prot, MAP_SHARED, fd, 0);
+}
+
+static int transfer(const GbmMesaImage &image, const struct vma *vma, void *addr,
+		    uint32_t direction)
+{
+	const auto &view = image.view;
+	struct gbm_transfer_args args = {
+		.width = view.width,
+		.height = view.height,
+		.row_bytes = drv_stride_from_format(view.format, view.width, 0),
+		.stride = view.packed ? view.width : vma->map_strides[0],
+		.addr = addr,
+		.upload = direction == BO_MAP_WRITE,
+	};
+	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+	return image.drv->cpu->transfer(image.bo, &args);
+}
+
+int gbm_mesa_bo_sync_mapped(struct vma *vma, uint32_t direction)
+{
+	auto &mapping = *static_cast<GbmMesaMapping *>(vma->priv);
+	if (!mapping.direct_fd) {
+		if (direction == BO_MAP_WRITE && !(vma->map_flags & BO_MAP_WRITE))
+			return 0;
+		return transfer(*mapping.image, vma, vma->addr, direction);
+	}
+
+	// Keep the same pointer and permissions across flush and reread. If
+	// restarting failed, retry START without sending an unmatched END.
+	const int fd = mapping.direct_fd.Get();
+	if (!mapping.access_error) {
+		int ret = sync_dma_buf(fd, vma->map_flags, DMA_BUF_SYNC_END);
+		if (ret)
+			return ret;
+	}
+	mapping.access_error = begin_cpu_access(fd, vma->map_flags);
+	return mapping.access_error;
 }
 
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, size_t plane, uint32_t map_flags)
 {
-	auto priv = (GbmMesaBoPriv *)bo->priv;
-	if (!priv->image)
+	const auto &priv = *static_cast<const GbmMesaBoPriv *>(bo->priv);
+	if (!priv.image)
 		return MAP_FAILED;
 
-	vma->length = bo->meta.total_size + bo->meta.offsets[0];
-	std::unique_ptr<GbmMesaMapping> mapping(new (std::nothrow) GbmMesaMapping{priv->image});
+	std::unique_ptr<GbmMesaMapping> mapping(new (std::nothrow) GbmMesaMapping{ priv.image });
 	if (!mapping)
 		return MAP_FAILED;
-	const auto &image = *mapping->image;
-	void *buf = MAP_FAILED;
-	if (image.view.format == DRM_FORMAT_R8 && !image.view.packed &&
-	    image.modifier == DRM_FORMAT_MOD_LINEAR)
-		buf = map_linear_r8(priv->fds[0].Get(), vma->length, map_flags, mapping.get());
+	const auto &image = *priv.image;
+	const auto &view = image.view;
 
-	// Some exporters only support mapping through Mesa.
-	if (buf == MAP_FAILED && can_map_via_mesa(bo, image.view)) {
-		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
-		image.drv->wrapper->map(image.bo, image.view.width, image.view.height, &buf,
-				       &mapping->cookie);
+	// Use the producer's layout directly whenever the exporter permits it.
+	// A dma-buf can contain several logical planes backed by one linear R8.
+	if (image.modifier == DRM_FORMAT_MOD_LINEAR && can_map(bo, view, true)) {
+		const int fd = priv.fds[0].Get();
+		vma->length = bo->meta.total_size + bo->meta.offsets[0];
+		void *addr = map_linear(image, fd, vma->length, map_flags);
+		if (addr != MAP_FAILED) {
+			UniqueFd owned(fcntl(fd, F_DUPFD_CLOEXEC, 0));
+			int ret = owned ? begin_cpu_access(fd, map_flags) : -errno;
+			if (!ret) {
+				mapping->direct_fd = std::move(owned);
+				vma->priv = mapping.release();
+				return addr;
+			}
+			munmap(addr, vma->length);
+			// Fall back only when synchronization is unsupported. An
+			// actual I/O failure must reach the caller.
+			if (ret != -ENOTTY && ret != -EOPNOTSUPP && ret != -ENOSYS)
+				return MAP_FAILED;
+		}
 	}
-	if (buf != MAP_FAILED)
-		vma->priv = mapping.release();
 
-	return buf;
+	// Mesa can return a new address and pitch on every map. Give the
+	// caller stable storage and map the GBM image only for each transfer.
+	if ((map_flags & BO_MAP_IN_PLACE) || !can_map(bo, view, false))
+		return MAP_FAILED;
+	if (!image.drv->cpu) {
+		drv_loge("Staged CPU access requires an updated " GBM_WRAPPER_NAME);
+		return MAP_FAILED;
+	}
+	const uint32_t stride = view.packed ? view.width : vma->map_strides[0];
+	if (!stride || view.height > SIZE_MAX / stride)
+		return MAP_FAILED;
+	vma->length = static_cast<size_t>(view.height) * stride;
+	void *addr =
+	    mmap(nullptr, vma->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (addr == MAP_FAILED)
+		return MAP_FAILED;
+	// A write-only lock may change only part of the allocation.
+	if (transfer(image, vma, addr, BO_MAP_READ)) {
+		munmap(addr, vma->length);
+		return MAP_FAILED;
+	}
+	vma->priv = mapping.release();
+	return addr;
 }
 
 int gbm_mesa_bo_unmap(struct bo *, struct vma *vma)
 {
-	// The final caller can be a different import, or an object whose
-	// bo_release already ran. Always use the original image and its cookie.
+	// The last reference can belong to another import or a released bo.
 	std::unique_ptr<GbmMesaMapping> mapping(static_cast<GbmMesaMapping *>(vma->priv));
 	vma->priv = nullptr;
+	int ret = mapping->access_error;
 	if (mapping->direct_fd) {
-		int ret = sync_dma_buf(mapping->direct_fd.Get(), vma->map_flags, DMA_BUF_SYNC_END);
-		if (ret)
-			drv_loge("Failed to end dma-buf CPU access: %s", strerror(-ret));
-		return munmap(vma->addr, vma->length);
+		if (!ret)
+			ret = sync_dma_buf(mapping->direct_fd.Get(), vma->map_flags,
+					   DMA_BUF_SYNC_END);
+	} else if (vma->map_flags & BO_MAP_WRITE) {
+		ret = transfer(*mapping->image, vma, vma->addr, BO_MAP_WRITE);
 	}
-	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
-	mapping->image->drv->wrapper->unmap(mapping->image->bo, mapping->cookie);
-	return 0;
-}
-
-uint32_t gbm_mesa_bo_get_map_stride(struct bo *bo)
-{
-	auto priv = (GbmMesaBoPriv *)bo->priv;
-
-	return priv->map_stride;
+	if (munmap(vma->addr, vma->length) && !ret)
+		ret = -errno;
+	return ret;
 }

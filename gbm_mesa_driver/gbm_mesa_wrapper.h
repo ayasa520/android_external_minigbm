@@ -17,6 +17,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct gbm_device;
 struct gbm_bo;
@@ -55,4 +56,21 @@ struct gbm_ops {
 	void (*map)(struct gbm_bo *bo, int w, int h, void **addr, void **map_data);
 
 	void (*unmap)(struct gbm_bo *bo, void *map_data);
+};
+
+// Keep the original ops table usable by older gralloc modules. A one-shot
+// transfer needs the pitch returned by Mesa, which the old map callback drops.
+struct gbm_transfer_args {
+	uint32_t width;
+	uint32_t height;
+	uint32_t row_bytes;
+	uint32_t stride;
+	void *addr;
+	bool upload;
+};
+
+// Optional CPU mapping support, looked up separately from the legacy table.
+struct gbm_cpu_ops {
+	bool (*is_linear)(struct gbm_bo *bo, uint32_t stride);
+	int (*transfer)(struct gbm_bo *bo, const struct gbm_transfer_args *args);
 };

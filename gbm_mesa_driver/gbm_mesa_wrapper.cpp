@@ -275,7 +275,51 @@ static void gbm_unmap(struct gbm_bo *bo, void *map_data)
 	gbm_bo_unmap(bo, map_data);
 }
 
+static bool gbm_is_linear(struct gbm_bo *bo, uint32_t stride)
+{
+	return gbm_bo_get_modifier(bo) == DRM_FORMAT_MOD_LINEAR && gbm_bo_get_stride(bo) == stride;
+}
+
+// A GBM map can be a temporary copy. Complete each transfer with its own
+// unmap so uploads reach the image and downloads see new producer writes.
+static int gbm_transfer(struct gbm_bo *bo, const struct gbm_transfer_args *args)
+{
+	if (!args->addr || !args->width || !args->height || !args->row_bytes ||
+	    args->stride < args->row_bytes || uint64_t(args->stride) * args->height > SIZE_MAX)
+		return -EINVAL;
+
+	void *cookie = nullptr;
+	uint32_t pitch = 0;
+	const int flags = args->upload ? GBM_BO_TRANSFER_WRITE : GBM_BO_TRANSFER_READ;
+	errno = 0;
+	auto *src = static_cast<uint8_t *>(
+	    gbm_bo_map(bo, 0, 0, args->width, args->height, flags, &pitch, &cookie));
+	if (!src || src == MAP_FAILED)
+		return errno ? -errno : -EIO;
+
+	int ret = 0;
+	if (pitch < args->row_bytes || uint64_t(pitch) * args->height > SIZE_MAX) {
+		ret = -EINVAL;
+	} else {
+		auto *dst = static_cast<uint8_t *>(args->addr);
+		uint32_t stride = args->stride;
+		if (args->upload) {
+			std::swap(dst, src);
+			std::swap(stride, pitch);
+		}
+		for (size_t y = 0; y < args->height; y++)
+			memcpy(dst + y * stride, src + y * pitch, args->row_bytes);
+	}
+	gbm_bo_unmap(bo, cookie);
+	return ret;
+}
+
 extern "C" {
+
+__attribute__((visibility("default"))) extern const struct gbm_cpu_ops gbm_mesa_cpu_ops = {
+	.is_linear = gbm_is_linear,
+	.transfer = gbm_transfer,
+};
 
 struct gbm_ops gbm_ops = {
 	.get_gbm_format = get_gbm_mesa_format,

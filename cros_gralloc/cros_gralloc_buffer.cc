@@ -143,11 +143,15 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 	}
 
 	if (map_flags) {
+		// R8, Y8 and BLOB use the same DRM format. Only BLOB requires an
+		// in-place lock, even when the other formats also have one row.
+		if (hnd_->droid_format == HAL_PIXEL_FORMAT_BLOB)
+			map_flags |= BO_MAP_IN_PLACE;
 		if (lock_data_[0]) {
 			// Nested locks share the original mapping and its access permissions.
 			if (map_flags & ~lock_data_[0]->vma->map_flags)
 				return -EINVAL;
-			int ret = drv_bo_invalidate(bo_, lock_data_[0]);
+			int ret = drv_bo_relock(bo_, lock_data_[0]);
 			if (ret)
 				return ret;
 		} else {
@@ -188,14 +192,12 @@ int32_t cros_gralloc_buffer::unlock()
 		return -EINVAL;
 	}
 
-	if (!--lockcount_) {
-		if (lock_data_[0]) {
-			drv_bo_flush_or_unmap(bo_, lock_data_[0]);
-			lock_data_[0] = nullptr;
-		}
-	}
+	if (--lockcount_ || !lock_data_[0])
+		return 0;
 
-	return 0;
+	int ret = drv_bo_flush_or_unmap(bo_, lock_data_[0]);
+	lock_data_[0] = nullptr;
+	return ret;
 }
 
 int32_t cros_gralloc_buffer::resource_info(uint32_t strides[DRV_MAX_PLANES],

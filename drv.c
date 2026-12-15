@@ -265,13 +265,9 @@ static void drv_bo_mapping_destroy(struct bo *bo)
 
 			if (!--mapping->vma->refcount) {
 				int ret = drv->backend->bo_unmap(bo, mapping->vma);
-				if (ret) {
-					pthread_mutex_unlock(&drv->mappings_lock);
-					assert(ret);
-					drv_loge("munmap failed\n");
-					return;
-				}
-
+				/* Even on a writeback error the VMA is no longer usable. */
+				if (ret)
+					drv_loge("Final buffer unmap failed: %d\n", ret);
 				free(mapping->vma);
 			}
 
@@ -453,16 +449,18 @@ struct bo *drv_bo_import(struct driver *drv, struct drv_import_fd_data *data)
 		}
 
 		lseek(data->fds[plane], 0, SEEK_SET);
-		if (plane == bo->meta.num_planes - 1 || data->offsets[plane + 1] == 0)
-			bo->meta.sizes[plane] = seek_end - data->offsets[plane];
-		else
-			bo->meta.sizes[plane] = data->offsets[plane + 1] - data->offsets[plane];
-
-		if ((int64_t)bo->meta.offsets[plane] + bo->meta.sizes[plane] > seek_end) {
-			drv_loge("buffer size is too large.\n");
+		/* Validate in the fd's size domain before narrowing to a plane size. */
+		int64_t end = seek_end;
+		if (plane + 1 < bo->meta.num_planes && data->offsets[plane + 1])
+			end = data->offsets[plane + 1];
+		const int64_t size = end - data->offsets[plane];
+		if (end > seek_end || size < 0 || size > UINT32_MAX ||
+		    (uint64_t)size > SIZE_MAX - bo->meta.total_size) {
+			drv_loge("Invalid plane size.\n");
 			goto destroy_bo;
 		}
 
+		bo->meta.sizes[plane] = (uint32_t)size;
 		bo->meta.total_size += bo->meta.sizes[plane];
 	}
 
@@ -589,38 +587,39 @@ out:
 	return ret;
 }
 
+/* Reusing a lock must not overwrite an existing CPU view with a staged copy. */
+int drv_bo_relock(struct bo *bo, struct mapping *mapping)
+{
+	const struct backend *backend = bo->drv->backend;
+	if (backend->bo_can_share_mapping && !backend->bo_can_share_mapping(bo, mapping->vma))
+		return -EFAULT;
+	return backend->bo_invalidate ? backend->bo_invalidate(bo, mapping) : 0;
+}
+
 int drv_bo_invalidate(struct bo *bo, struct mapping *mapping)
 {
-	int ret = 0;
-
 	assert(mapping);
 	assert(mapping->vma);
 	assert(mapping->refcount > 0);
 	assert(mapping->vma->refcount > 0);
 
-	if (bo->drv->backend->bo_invalidate)
-		ret = bo->drv->backend->bo_invalidate(bo, mapping);
-	else if (bo->drv->backend->bo_sync_mapped)
-		ret = bo->drv->backend->bo_sync_mapped(mapping->vma);
-
-	return ret;
+	if (bo->drv->backend->bo_sync_mapped)
+		return bo->drv->backend->bo_sync_mapped(mapping->vma, BO_MAP_READ);
+	return drv_bo_relock(bo, mapping);
 }
 
 int drv_bo_flush(struct bo *bo, struct mapping *mapping)
 {
-	int ret = 0;
-
 	assert(mapping);
 	assert(mapping->vma);
 	assert(mapping->refcount > 0);
 	assert(mapping->vma->refcount > 0);
 
+	if (bo->drv->backend->bo_sync_mapped)
+		return bo->drv->backend->bo_sync_mapped(mapping->vma, BO_MAP_WRITE);
 	if (bo->drv->backend->bo_flush)
-		ret = bo->drv->backend->bo_flush(bo, mapping);
-	else if (bo->drv->backend->bo_sync_mapped)
-		ret = bo->drv->backend->bo_sync_mapped(mapping->vma);
-
-	return ret;
+		return bo->drv->backend->bo_flush(bo, mapping);
+	return 0;
 }
 
 int drv_bo_flush_or_unmap(struct bo *bo, struct mapping *mapping)

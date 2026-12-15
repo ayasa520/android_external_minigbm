@@ -278,7 +278,7 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
     ret = mDriver->lock(bufferHandle, acquireFenceFd, /*close_acquire_fence=*/false, &rect,
                         mapUsage, addr);
     if (ret) {
-        hidlCb(Error::BAD_VALUE, nullptr);
+        hidlCb(ret == -EFAULT ? Error::NO_RESOURCES : Error::BAD_VALUE, nullptr);
         return Void();
     }
 
@@ -372,7 +372,7 @@ Return<Error> CrosGralloc4Mapper::rereadLockedBuffer(void* rawHandle) {
     int ret = mDriver->invalidate(bufferHandle);
     if (ret) {
         ALOGE("Failed to rereadLockedBuffer. Failed to invalidate.");
-        return Error::BAD_BUFFER;
+        return ret == -EINVAL ? Error::BAD_BUFFER : Error::NO_RESOURCES;
     }
 
     return Error::NONE;

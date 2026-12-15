@@ -52,6 +52,8 @@ extern "C" {
 #define BO_MAP_READ (1 << 0)
 #define BO_MAP_WRITE (1 << 1)
 #define BO_MAP_READ_WRITE (BO_MAP_READ | BO_MAP_WRITE)
+/* The caller needs a shared view of the allocation, never a temporary copy. */
+#define BO_MAP_IN_PLACE (1 << 2)
 
 /* This is our extension to <drm_fourcc.h>.  We need to make sure we don't step
  * on the namespace of already defined formats, which can be done by using invalid
@@ -152,6 +154,8 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 		 struct mapping **map_data, size_t plane);
 
 int drv_bo_unmap(struct bo *bo, struct mapping *mapping);
+
+int drv_bo_relock(struct bo *bo, struct mapping *mapping);
 
 int drv_bo_invalidate(struct bo *bo, struct mapping *mapping);
 
