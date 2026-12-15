@@ -81,6 +81,18 @@ int convertToCrosDescriptor(const BufferDescriptorInfo& descriptor,
 }
 
 int convertToMapUsage(uint64_t grallocUsage, uint32_t* outMapUsage) {
+    // Each CPU field encodes a frequency. Reserved values must not turn
+    // into valid access flags when the common helper tests the masks.
+    const auto read = static_cast<BufferUsage>(grallocUsage & BufferUsage::CPU_READ_MASK);
+    const auto write = static_cast<BufferUsage>(grallocUsage & BufferUsage::CPU_WRITE_MASK);
+    if (read != BufferUsage::CPU_READ_NEVER && read != BufferUsage::CPU_READ_RARELY &&
+        read != BufferUsage::CPU_READ_OFTEN) {
+        return -EINVAL;
+    }
+    if (write != BufferUsage::CPU_WRITE_NEVER && write != BufferUsage::CPU_WRITE_RARELY &&
+        write != BufferUsage::CPU_WRITE_OFTEN) {
+        return -EINVAL;
+    }
     *outMapUsage = cros_gralloc_convert_map_usage(grallocUsage);
     return 0;
 }

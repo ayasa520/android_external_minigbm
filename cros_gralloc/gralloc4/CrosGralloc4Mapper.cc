@@ -198,23 +198,28 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    if (cpuUsage == 0) {
-        ALOGE("Failed to lock. Bad cpu usage: %" PRIu64 ".", cpuUsage);
+    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
+    if (crosHandle == nullptr) {
+        ALOGE("Failed to lock. Invalid handle.");
         hidlCb(Error::BAD_VALUE, nullptr);
         return Void();
+    }
+
+    // Android 13's external camera HAL passes the stream usage to lock().
+    // Accept its CPU writes only with flags already present on the buffer.
+    constexpr uint64_t cameraWrite = BufferUsage::CAMERA_OUTPUT | BufferUsage::CPU_WRITE_OFTEN;
+    constexpr uint64_t cpuMask = BufferUsage::CPU_READ_MASK | BufferUsage::CPU_WRITE_MASK;
+    const uint64_t bufferUsage = static_cast<uint32_t>(crosHandle->usage);
+    if ((cpuUsage & cameraWrite) == cameraWrite && !(cpuUsage & ~bufferUsage)) {
+        cpuUsage &= cpuMask;
     }
 
     uint32_t mapUsage = 0;
     int ret = convertToMapUsage(cpuUsage, &mapUsage);
-    if (ret) {
-        ALOGE("Failed to lock. Convert usage failed.");
-        hidlCb(Error::BAD_VALUE, nullptr);
-        return Void();
-    }
-
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (crosHandle == nullptr) {
-        ALOGE("Failed to lock. Invalid handle.");
+    // Compare access directions, not the requested access frequency.
+    const uint32_t allowed = cros_gralloc_convert_map_usage(bufferUsage);
+    if (ret || !mapUsage || (cpuUsage & ~cpuMask) || (mapUsage & ~allowed)) {
+        ALOGE("Failed to lock. Bad CPU usage: %" PRIu64 ".", cpuUsage);
         hidlCb(Error::BAD_VALUE, nullptr);
         return Void();
     }
@@ -243,16 +248,9 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    if (region.width > crosHandle->width) {
-        ALOGE("Failed to lock. Invalid region: width greater than buffer width (%d vs %d).",
-              region.width, crosHandle->width);
-        hidlCb(Error::BAD_VALUE, nullptr);
-        return Void();
-    }
-
-    if (region.height > crosHandle->height) {
-        ALOGE("Failed to lock. Invalid region: height greater than buffer height (%d vs %d).",
-              region.height, crosHandle->height);
+    if (static_cast<uint64_t>(region.left) + region.width > crosHandle->width ||
+        static_cast<uint64_t>(region.top) + region.height > crosHandle->height) {
+        ALOGE("Failed to lock. Access region exceeds buffer bounds.");
         hidlCb(Error::BAD_VALUE, nullptr);
         return Void();
     }
@@ -283,7 +281,10 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    hidlCb(Error::NONE, addr[0]);
+    // The driver returns the start of each plane. Mapper 4 clients add
+    // PlaneLayout::offsetInBytes to the returned pointer, so give them the
+    // start of the allocation even when plane zero has a leading offset.
+    hidlCb(Error::NONE, addr[0] - crosHandle->offsets[0]);
     return Void();
 }
 
