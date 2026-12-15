@@ -15,6 +15,7 @@
 
 #include "cros_gralloc/cros_gralloc_helpers.h"
 #include "cros_gralloc/gralloc4/CrosGralloc4Utils.h"
+#include "util.h"
 
 using aidl::android::hardware::graphics::common::BlendMode;
 using aidl::android::hardware::graphics::common::Dataspace;
@@ -425,6 +426,30 @@ Return<void> CrosGralloc4Mapper::get(void* rawHandle, const MetadataType& metada
     return Void();
 }
 
+static int getSizedPlaneLayouts(uint32_t format, uint32_t width, uint32_t height,
+                                std::vector<PlaneLayout>* layouts) {
+    int ret = getPlaneLayouts(format, layouts);
+    if (ret) {
+        return ret;
+    }
+    // Partial subsampling blocks at the right and bottom still have a sample.
+    for (auto& plane : *layouts) {
+        plane.widthInSamples = DIV_ROUND_UP(width, plane.horizontalSubsampling);
+        plane.heightInSamples = DIV_ROUND_UP(height, plane.verticalSubsampling);
+    }
+    return 0;
+}
+
+static android::status_t encodeDefaultCrop(const std::vector<PlaneLayout>& layouts,
+                                           hidl_vec<uint8_t>* metadata) {
+    std::vector<Rect> crops(layouts.size());
+    for (size_t i = 0; i < layouts.size(); ++i) {
+        crops[i].right = layouts[i].widthInSamples;
+        crops[i].bottom = layouts[i].heightInSamples;
+    }
+    return android::gralloc4::encodeCrop(crops, metadata);
+}
+
 Return<void> CrosGralloc4Mapper::get(const cros_gralloc_buffer* crosBuffer,
                                      const MetadataType& metadataType, get_cb hidlCb) {
     hidl_vec<uint8_t> encodedMetadata;
@@ -493,37 +518,27 @@ Return<void> CrosGralloc4Mapper::get(const cros_gralloc_buffer* crosBuffer,
     } else if (metadataType == android::gralloc4::MetadataType_ChromaSiting) {
         status = android::gralloc4::encodeChromaSiting(android::gralloc4::ChromaSiting_None,
                                                        &encodedMetadata);
-    } else if (metadataType == android::gralloc4::MetadataType_PlaneLayouts) {
+    } else if (metadataType == android::gralloc4::MetadataType_PlaneLayouts ||
+               metadataType == android::gralloc4::MetadataType_Crop) {
         std::vector<PlaneLayout> planeLayouts;
-        getPlaneLayouts(crosBuffer->get_format(), &planeLayouts);
-
-        for (size_t plane = 0; plane < planeLayouts.size(); plane++) {
-            PlaneLayout& planeLayout = planeLayouts[plane];
-            planeLayout.offsetInBytes = crosBuffer->get_plane_offset(plane);
-            planeLayout.strideInBytes = crosBuffer->get_plane_stride(plane);
-            planeLayout.totalSizeInBytes = crosBuffer->get_plane_size(plane);
-            planeLayout.widthInSamples =
-                    crosBuffer->get_width() / planeLayout.horizontalSubsampling;
-            planeLayout.heightInSamples =
-                    crosBuffer->get_height() / planeLayout.verticalSubsampling;
+        if (getSizedPlaneLayouts(crosBuffer->get_format(), crosBuffer->get_width(),
+                                 crosBuffer->get_height(), &planeLayouts) ||
+            planeLayouts.size() != crosBuffer->get_num_planes()) {
+            hidlCb(Error::UNSUPPORTED, encodedMetadata);
+            return Void();
         }
 
-        status = android::gralloc4::encodePlaneLayouts(planeLayouts, &encodedMetadata);
-    } else if (metadataType == android::gralloc4::MetadataType_Crop) {
-        const uint32_t numPlanes = crosBuffer->get_num_planes();
-        const uint32_t w = crosBuffer->get_width();
-        const uint32_t h = crosBuffer->get_height();
-        std::vector<aidl::android::hardware::graphics::common::Rect> crops;
-        for (uint32_t plane = 0; plane < numPlanes; plane++) {
-            aidl::android::hardware::graphics::common::Rect crop;
-            crop.left = 0;
-            crop.top = 0;
-            crop.right = w;
-            crop.bottom = h;
-            crops.push_back(crop);
+        if (metadataType == android::gralloc4::MetadataType_PlaneLayouts) {
+            for (size_t plane = 0; plane < planeLayouts.size(); ++plane) {
+                PlaneLayout& layout = planeLayouts[plane];
+                layout.offsetInBytes = crosBuffer->get_plane_offset(plane);
+                layout.strideInBytes = crosBuffer->get_plane_stride(plane);
+                layout.totalSizeInBytes = crosBuffer->get_plane_size(plane);
+            }
+            status = android::gralloc4::encodePlaneLayouts(planeLayouts, &encodedMetadata);
+        } else {
+            status = encodeDefaultCrop(planeLayouts, &encodedMetadata);
         }
-
-        status = android::gralloc4::encodeCrop(crops, &encodedMetadata);
     } else if (metadataType == android::gralloc4::MetadataType_Dataspace) {
         status = android::gralloc4::encodeDataspace(crosMetadata->dataspace, &encodedMetadata);
     } else if (metadataType == android::gralloc4::MetadataType_BlendMode) {
@@ -729,18 +744,12 @@ Return<void> CrosGralloc4Mapper::getFromBufferDescriptorInfo(
             return Void();
         }
 
-        size_t numPlanes = drv_num_planes_from_format(drmFormat);
-
-        std::vector<aidl::android::hardware::graphics::common::Rect> crops;
-        for (size_t plane = 0; plane < numPlanes; plane++) {
-            aidl::android::hardware::graphics::common::Rect crop;
-            crop.left = 0;
-            crop.top = 0;
-            crop.right = descriptor.width;
-            crop.bottom = descriptor.height;
-            crops.push_back(crop);
+        std::vector<PlaneLayout> planeLayouts;
+        if (getSizedPlaneLayouts(drmFormat, descriptor.width, descriptor.height, &planeLayouts)) {
+            hidlCb(Error::UNSUPPORTED, encodedMetadata);
+            return Void();
         }
-        status = android::gralloc4::encodeCrop(crops, &encodedMetadata);
+        status = encodeDefaultCrop(planeLayouts, &encodedMetadata);
     } else if (metadataType == android::gralloc4::MetadataType_Dataspace) {
         status = android::gralloc4::encodeDataspace(Dataspace::UNKNOWN, &encodedMetadata);
     } else if (metadataType == android::gralloc4::MetadataType_BlendMode) {
@@ -861,6 +870,12 @@ Return<void> CrosGralloc4Mapper::listSupportedMetadataTypes(listSupportedMetadat
             },
             {
                     android::gralloc4::MetadataType_PlaneLayouts,
+                    "",
+                    /*isGettable=*/true,
+                    /*isSettable=*/false,
+            },
+            {
+                    android::gralloc4::MetadataType_Crop,
                     "",
                     /*isGettable=*/true,
                     /*isSettable=*/false,
@@ -993,6 +1008,9 @@ Return<void> CrosGralloc4Mapper::dumpBuffer(const cros_gralloc_buffer* crosBuffe
     get(crosBuffer, metadataType, metadata_get_callback);
 
     metadataType = android::gralloc4::MetadataType_PlaneLayouts;
+    get(crosBuffer, metadataType, metadata_get_callback);
+
+    metadataType = android::gralloc4::MetadataType_Crop;
     get(crosBuffer, metadataType, metadata_get_callback);
 
     metadataType = android::gralloc4::MetadataType_Dataspace;
