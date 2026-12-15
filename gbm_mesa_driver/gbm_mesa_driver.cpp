@@ -28,13 +28,18 @@ struct backend gbm_mesa_backend = {
 	.init = gbm_mesa_driver_init,
 	.close = gbm_mesa_driver_close,
 	.bo_create = gbm_mesa_bo_create,
-	.bo_destroy = gbm_mesa_bo_destroy,
+	// Each bo owns its plane fds. Destroy its private state on every release.
+	.bo_release = gbm_mesa_bo_release,
+	// Mesa owns the underlying GEM handles. There is no separate last-handle teardown.
+	.bo_destroy = [](struct bo *) { return 0; },
 	.bo_import = gbm_mesa_bo_import,
 	.bo_map = gbm_mesa_bo_map,
 	.bo_unmap = gbm_mesa_bo_unmap,
+	.bo_get_plane_fd = gbm_mesa_bo_get_plane_fd,
 	.bo_get_map_stride = gbm_mesa_bo_get_map_stride,
 	.resolve_format_and_use_flags = gbm_mesa_resolve_format_and_use_flags,
-	.bo_get_plane_fd = gbm_mesa_bo_get_plane_fd,
+	.bo_can_share_mapping = gbm_mesa_bo_can_share_mapping,
+	.bo_sync_mapped = gbm_mesa_bo_sync_mapped,
 };
 
 struct backend *init_external_backend()

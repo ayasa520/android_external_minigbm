@@ -18,12 +18,15 @@
 
 #include <gbm.h>
 
+#include <utility>
+#include "UniqueFd.h"
 #include "../drv.h"
 #include "gbm_mesa_wrapper.h"
 
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <log/log.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #include <cutils/properties.h>
@@ -150,14 +153,20 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 		return -EINVAL;
 	}
 
-	/* gbm_mesa will create new fd, therefore it's our responsibility to close it once we don't
-	 * need the buffer */
-	args->out_fd = gbm_bo_get_fd(bo);
+	// Keep the exported dma-buf local until the optional pitch probe succeeds.
+	// The allocator takes ownership only after this function returns success.
+	errno = 0;
+	UniqueFd fd(gbm_bo_get_fd(bo));
+	if (!fd) {
+		const int err = errno ? errno : EIO;
+		ALOGE("Could not export GBM buffer: %s", strerror(err));
+		gbm_bo_destroy(bo);
+		return -err;
+	}
 
 	args->out_stride = gbm_bo_get_stride(bo);
 	args->out_modifier = gbm_bo_get_modifier(bo);
 
-	/* Buffer is now handled through the system via out_fd, we can now destroy gbm_mesa bo */
 	gbm_bo_destroy(bo);
 
 	if (args->needs_map_stride) {
@@ -168,28 +177,42 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 			.height = args->height,
 			.format = gbm_format,
 			.num_fds = 1,
-			.fds[0] = args->out_fd,
+			.fds[0] = fd.Get(),
 			.strides[0] = (int)args->out_stride,
 			.modifier = args->out_modifier,
 		};
 		void *addr = NULL;
 		void *map_data = NULL;
 
+		errno = 0;
 		bo = gbm_bo_import(args->gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
+		if (!bo) {
+			const int err = errno ? errno : EIO;
+			ALOGE("Could not reimport GBM buffer for CPU pitch: %s", strerror(err));
+			return -err;
+		}
 
 		int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
 
+		errno = 0;
 		addr = gbm_bo_map(bo, 0, 0, args->width, args->height, flags, &args->out_map_stride,
 				  &map_data);
-		if (addr == NULL) {
-			ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
-		} else {
-			gbm_bo_unmap(bo, map_data);
+		if (!addr || addr == MAP_FAILED) {
+			const int err = errno ? errno : EIO;
+			ALOGE("Could not map GBM buffer for CPU pitch: %s", strerror(err));
+			gbm_bo_destroy(bo);
+			return -err;
 		}
 
+		gbm_bo_unmap(bo, map_data);
 		gbm_bo_destroy(bo);
+		if (!args->out_map_stride) {
+			ALOGE("GBM returned an empty CPU pitch");
+			return -EINVAL;
+		}
 	}
 
+	args->out_fd = fd.Release();
 	return 0;
 }
 
@@ -198,7 +221,6 @@ static struct gbm_bo *gbm_import(struct gbm_device *gbm, int buf_fd, uint32_t wi
 				 uint32_t height, uint32_t stride, uint64_t modifier,
 				 uint32_t drm_format)
 {
-	struct gbm_bo *bo = NULL;
 	struct gbm_import_fd_modifier_data data = {
 		.width = width,
 		.height = height,
@@ -209,8 +231,12 @@ static struct gbm_bo *gbm_import(struct gbm_device *gbm, int buf_fd, uint32_t wi
 		.modifier = modifier,
 	};
 
-	bo = gbm_bo_import(gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
-
+	auto *bo = gbm_bo_import(gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
+	if (bo && drm_format == DRM_FORMAT_R8 && height > 1 && gbm_bo_get_stride(bo) != stride) {
+		ALOGE("Imported R8 pitch differs from the supplied stride %u", stride);
+		gbm_bo_destroy(bo);
+		return nullptr;
+	}
 	return bo;
 }
 
@@ -225,9 +251,22 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
 
 	uint32_t stride = 0;
 	*addr = gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
-	if (*addr == NULL) {
+	if (!*addr || *addr == MAP_FAILED) {
+		*map_data = nullptr;
 		*addr = MAP_FAILED;
-		ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
+		ALOGE("Could not map GBM buffer %dx%d", w, h);
+		return;
+	}
+
+	// Both native R8 and packed images expose their storage pitch to Android.
+	// A multi-row staging map with a different pitch cannot represent it.
+	if (gbm_bo_get_format(bo) != GBM_FORMAT_R8)
+		return;
+	if (stride < static_cast<uint32_t>(w) || (h > 1 && stride != gbm_bo_get_stride(bo))) {
+		ALOGE("Invalid R8 CPU pitch %u for %dx%d", stride, w, h);
+		gbm_bo_unmap(bo, *map_data);
+		*map_data = nullptr;
+		*addr = MAP_FAILED;
 	}
 }
 

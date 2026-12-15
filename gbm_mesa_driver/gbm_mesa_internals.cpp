@@ -32,19 +32,26 @@ extern "C" {
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <functional>
 #include <gbm.h>
 #include <glob.h>
 #include <iterator>
 #include <linux/dma-buf.h>
 #include <log/log.h>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -137,12 +144,28 @@ struct GbmMesaDriver {
 	void *dl_handle = nullptr;
 
 	UniqueFd gbm_node_fd;
-	UniqueFd gpu_node_fd;
 };
 
 struct GbmMesaDriverPriv {
 	std::shared_ptr<GbmMesaDriver> gbm_mesa_drv;
 };
+
+// The allocator can receive several Binder requests at once. The Mesa wrapper
+// caches modifiers process-wide and its stride probe maps and unmaps through
+// the GBM device's shared DRI context. Serialize calls which initialize that
+// state or issue work on the mapping context. The lock is released before
+// clients access mapped pixels; buffer ownership is still managed by gralloc.
+static std::mutex gbm_mesa_context_mutex;
+
+static std::string drm_driver_name(int fd)
+{
+	drmVersionPtr version = drmGetVersion(fd);
+	if (!version)
+		return {};
+	std::string name = version->name ? version->name : "";
+	drmFreeVersion(version);
+	return name;
+}
 
 /*
  * Check if target device has KMS.
@@ -184,12 +207,7 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
 			continue;
 		}
 
-		drmVersionPtr drm_version;
-		drm_version = drmGetVersion(fd);
-		std::string drm_name(drm_version->name);
-		drmFreeVersion(drm_version);
-
-		if (found(fd, is_kms_dev(fd), drm_name))
+		if (found(fd, is_kms_dev(fd), drm_driver_name(fd)))
 			continue;
 
 		close(fd);
@@ -201,68 +219,63 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
 	return 0;
 }
 
-static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver *drv,
-								  bool mapper_sphal)
+static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver *drv)
 {
-	std::shared_ptr<GbmMesaDriver> gbm_mesa_drv;
+	if (drv->priv)
+		return static_cast<GbmMesaDriverPriv *>(drv->priv)->gbm_mesa_drv;
 
-	if (!drv->priv) {
-		gbm_mesa_drv = std::make_unique<GbmMesaDriver>();
+	auto gbm_mesa_drv = std::make_shared<GbmMesaDriver>();
 
-		char path[PROPERTY_VALUE_MAX];
-		if (property_get("gralloc.gbm.device", path, NULL) > 0) {
-			drv_logi("Using device %s as requested by gralloc.gbm.device\n", path);
-			gbm_mesa_drv->gbm_node_fd = UniqueFd(open(path, O_RDWR | O_CLOEXEC));
-		}
+	char path[PROPERTY_VALUE_MAX];
+	if (property_get("gralloc.gbm.device", path, NULL) > 0) {
+		drv_logi("Using device %s as requested by gralloc.gbm.device\n", path);
+		gbm_mesa_drv->gbm_node_fd = UniqueFd(open(path, O_RDWR | O_CLOEXEC));
+	}
 
-		open_drm_dev(false, [&](int fd, bool is_kms, std::string drm_name) -> bool {
+	if (!gbm_mesa_drv->gbm_node_fd) {
+		open_drm_dev(false, [&](int fd, bool, std::string driver) {
 			if (gbm_mesa_drv->gbm_node_fd)
 				return false;
 
-			drv_logi("Found GPU %s\n", drm_name.c_str());
+			drv_logi("Found GPU %s\n", driver.c_str());
 			gbm_mesa_drv->gbm_node_fd = UniqueFd(fd);
 			return true;
 		});
-
-		if (!gbm_mesa_drv->gbm_node_fd) {
-			drv_loge("Unable to find or open DRM node");
-			return nullptr;
-		}
-
-		gbm_mesa_drv->dl_handle = dlopen(GBM_WRAPPER_NAME, RTLD_NOW);
-		if (gbm_mesa_drv->dl_handle == nullptr) {
-			drv_loge("%s", dlerror());
-			drv_loge("Unable to open '%s' shared library", GBM_WRAPPER_NAME);
-			return nullptr;
-		}
-
-		auto get_gbm_ops =
-		    (struct gbm_ops * (*)(void)) dlsym(gbm_mesa_drv->dl_handle, GBM_GET_OPS_SYMBOL);
-		if (get_gbm_ops == nullptr) {
-			drv_loge("Unable to find '%s' symbol", GBM_GET_OPS_SYMBOL);
-			return nullptr;
-		}
-
-		gbm_mesa_drv->wrapper = get_gbm_ops();
-		if (gbm_mesa_drv->wrapper == nullptr) {
-			drv_loge("Unable to get wrapper ops");
-			return nullptr;
-		}
-
-		gbm_mesa_drv->gbm_dev =
-		    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
-		if (!gbm_mesa_drv->gbm_dev) {
-			drv_loge("Unable to create gbm_mesa driver");
-			return nullptr;
-		}
-
-		auto priv = new GbmMesaDriverPriv();
-		priv->gbm_mesa_drv = gbm_mesa_drv;
-		drv->priv = priv;
-	} else {
-		gbm_mesa_drv = ((GbmMesaDriverPriv *)drv->priv)->gbm_mesa_drv;
 	}
 
+	if (!gbm_mesa_drv->gbm_node_fd) {
+		drv_loge("Unable to find or open DRM node");
+		return nullptr;
+	}
+
+	gbm_mesa_drv->dl_handle = dlopen(GBM_WRAPPER_NAME, RTLD_NOW);
+	if (gbm_mesa_drv->dl_handle == nullptr) {
+		drv_loge("%s", dlerror());
+		drv_loge("Unable to open '%s' shared library", GBM_WRAPPER_NAME);
+		return nullptr;
+	}
+
+	auto get_gbm_ops =
+	    (struct gbm_ops * (*)(void)) dlsym(gbm_mesa_drv->dl_handle, GBM_GET_OPS_SYMBOL);
+	if (get_gbm_ops == nullptr) {
+		drv_loge("Unable to find '%s' symbol", GBM_GET_OPS_SYMBOL);
+		return nullptr;
+	}
+
+	gbm_mesa_drv->wrapper = get_gbm_ops();
+	if (gbm_mesa_drv->wrapper == nullptr) {
+		drv_loge("Unable to get wrapper ops");
+		return nullptr;
+	}
+
+	gbm_mesa_drv->gbm_dev =
+	    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
+	if (!gbm_mesa_drv->gbm_dev) {
+		drv_loge("Unable to create gbm_mesa driver");
+		return nullptr;
+	}
+
+	drv->priv = new GbmMesaDriverPriv{gbm_mesa_drv};
 	return gbm_mesa_drv;
 }
 
@@ -274,45 +287,192 @@ void gbm_mesa_driver_close(struct driver *drv)
 	}
 }
 
-struct GbmMesaBoPriv {
-	~GbmMesaBoPriv()
-	{
-		if (gbm_bo) {
-			auto wr = drv->wrapper;
-			wr->free(gbm_bo);
-		}
-	}
-
-	std::shared_ptr<GbmMesaDriver> drv;
-	uint32_t map_stride = 0;
-	UniqueFd fds[DRV_MAX_PLANES];
-	struct gbm_bo *gbm_bo = nullptr;
+struct GbmMesaView {
+	static constexpr uint32_t row_bytes = 4096;
+	uint32_t width;
+	uint32_t height;
+	uint32_t format;
+	bool has_logical_planes;
+	bool packed;
 };
 
-static void gbm_mesa_inode_to_handle(struct bo *bo)
-{
-	// DRM handles are used as unique buffer keys
-	// Since we are not relying on DRM, provide fstat->inode instead
-	auto priv = (GbmMesaBoPriv *)bo->priv;
+// Each CPU-visible import gets its own GBM image. The common mapping cache
+// can reuse a VMA for another import of the same dma-buf, so the image that
+// created the Mesa map cookie must live until that VMA is unmapped.
+struct GbmMesaImage {
+	GbmMesaImage(const std::shared_ptr<GbmMesaDriver> &driver, struct gbm_bo *object,
+		     const GbmMesaView &layout, uint64_t mod)
+	    : drv(driver), bo(object), view(layout), modifier(mod) {}
 
+	~GbmMesaImage()
+	{
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+		drv->wrapper->free(bo);
+	}
+
+	GbmMesaImage(const GbmMesaImage &) = delete;
+	GbmMesaImage &operator=(const GbmMesaImage &) = delete;
+	std::shared_ptr<GbmMesaDriver> drv;
+	struct gbm_bo *bo;
+	GbmMesaView view;
+	uint64_t modifier;
+};
+
+struct GbmMesaMapping {
+	std::shared_ptr<GbmMesaImage> image;
+	void *cookie = nullptr;
+	UniqueFd direct_fd{};
+};
+
+struct GbmMesaBoPriv {
+	std::shared_ptr<GbmMesaImage> image;
+	uint32_t map_stride = 0;
+	UniqueFd fds[DRV_MAX_PLANES];
+};
+
+static int gbm_mesa_inode_to_handle(struct bo *bo, const GbmMesaBoPriv &priv, bool shared_fd)
+{
+	// minigbm keys buffer references by handle. The Mesa wrapper stores
+	// only one dma-buf in a CPU mapping, even for several logical planes.
+	struct stat first = {};
 	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
 		struct stat sb;
-		fstat(priv->fds[plane].Get(), &sb);
+		if (fstat(priv.fds[plane].Get(), &sb))
+			return -errno;
+		if (!plane)
+			first = sb;
+		else if (shared_fd && (sb.st_dev != first.st_dev || sb.st_ino != first.st_ino)) {
+			drv_loge("Packed plane %zu belongs to a different dma-buf", plane);
+			return -EINVAL;
+		}
 		bo->handles[plane].u64 = sb.st_ino;
 	}
+	return 0;
+}
+
+// dma-buf exposes its allocation size through SEEK_END, not necessarily st_size.
+static int dma_buf_size(int fd, size_t *size)
+{
+	const off_t end = lseek(fd, 0, SEEK_END);
+	if (end < 0)
+		return -errno;
+	if (lseek(fd, 0, SEEK_SET) < 0)
+		return -errno;
+	if (!end)
+		return -EINVAL;
+	if (static_cast<uint64_t>(end) > SIZE_MAX)
+		return -EOVERFLOW;
+	*size = static_cast<size_t>(end);
+	return 0;
+}
+
+// Plane strides and offsets in an imported handle belong to the producer.
+// Gaps between planes and longer rows are valid; every visible sample must
+// still fall within the one R8 mapping exposed to gralloc.
+static int packed_span(const struct bo *bo, const uint32_t *strides, const uint32_t *offsets,
+		       uint64_t capacity, uint64_t *bytes)
+{
+	// Minimum visible width excludes Android YV12's allocator alignment.
+	const uint32_t format = drv_get_standard_fourcc(bo->meta.format);
+	uint64_t visible_end = 0;
+	uint64_t row_end = 0;
+	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
+		const uint32_t row_bytes = drv_stride_from_format(format, bo->meta.width, plane);
+		const uint32_t rows = drv_height_from_format(format, bo->meta.height, plane);
+		const uint64_t pitch = strides[plane];
+		if (!rows || !row_bytes || pitch < row_bytes || offsets[plane] < visible_end)
+			return -EINVAL;
+		const uint64_t last_row = offsets[plane] + (rows - 1) * pitch;
+		visible_end = last_row + row_bytes;
+		row_end = last_row + pitch;
+	}
+	if (!visible_end || visible_end > capacity)
+		return -EINVAL;
+	// A producer may omit trailing padding after its last visible row.
+	*bytes = std::min(row_end, capacity);
+	return 0;
+}
+
+// Only allocation chooses plane pitches. Imported layouts belong to their producer.
+static uint32_t packed_stride(const struct bo *bo)
+{
+	const auto &meta = bo->meta;
+	uint32_t stride = drv_stride_from_format(meta.format, meta.width, 0);
+	if (meta.num_planes == 1)
+		return stride;
+
+	// An odd-width interleaved chroma row still needs its last complete pair.
+	return std::max(stride, drv_stride_from_format(meta.format, meta.width, 1));
+}
+
+static int backing_view(const GbmMesaDriver &drv, struct bo *bo,
+			const struct drv_import_fd_data *data, GbmMesaView *view)
+{
+	const uint32_t width = bo->meta.width, height = bo->meta.height, format = bo->meta.format;
+	// The wrapper has a two-channel GBM alias for Android YV12. EGL imports
+	// the Android handle as DRM YVU420 and needs descriptors for Y, V and U.
+	// Keep that three-plane description even when the storage is one dma-buf.
+	const bool logical = format == DRM_FORMAT_YVU420_ANDROID ||
+			     !drv.wrapper->get_gbm_format(format);
+	*view = {width, height, format, logical, logical || (format == DRM_FORMAT_R8 && height == 1)};
+	if (!view->packed) {
+		if (!data || format != DRM_FORMAT_R8)
+			return 0;
+		size_t size;
+		int err = dma_buf_size(data->fds[0], &size);
+		if (err)
+			return err;
+		const uint64_t pitch = data->strides[0];
+		if (!width || !height || height > INT32_MAX || pitch < width || pitch > INT32_MAX ||
+		    data->offsets[0] + (height - 1) * pitch + width > size)
+			return -EINVAL;
+
+		// Cover the complete storage row when possible. Even older wrappers
+		// then enforce an exact pitch for a multi-row R8 mapping.
+		if (height * pitch <= size)
+			view->width = pitch;
+		return 0;
+	}
+	if (!width || !height || width > INT32_MAX / drv_bytes_per_pixel_from_format(format, 0) ||
+	    height > INT32_MAX)
+		return -EINVAL;
+
+	uint64_t bytes = width;
+	size_t capacity = UINT32_MAX;
+	if (data) {
+		int err = dma_buf_size(data->fds[0], &capacity);
+		if (err)
+			return err;
+		if (data->format_modifier != DRM_FORMAT_MOD_LINEAR &&
+		    data->format_modifier != DRM_FORMAT_MOD_INVALID)
+			return -EINVAL;
+	}
+	if (logical) {
+		if (!data)
+			drv_bo_from_format(bo, packed_stride(bo), height, format);
+		int err = packed_span(bo, data ? data->strides : bo->meta.strides,
+				      data ? data->offsets : bo->meta.offsets, capacity, &bytes);
+		if (err)
+			return err;
+	} else if (data) {
+		// A BLOB's logical width counts bytes from the transported plane offset.
+		bytes += data->offsets[0];
+	}
+
+	const uint64_t rows = DIV_ROUND_UP(bytes, GbmMesaView::row_bytes);
+	if (!rows || rows * GbmMesaView::row_bytes > std::min<uint64_t>(capacity, UINT32_MAX))
+		return -EINVAL;
+	view->width = GbmMesaView::row_bytes;
+	view->height = static_cast<uint32_t>(rows);
+	view->format = DRM_FORMAT_R8;
+	return 0;
 }
 
 int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 		       uint64_t use_flags)
 {
-	/* For some ARM SOCs, if no more free CMA available, buffer can be allocated in VRAM but HWC
-	 * won't be able to display it directly, using GPU for compositing */
-	bool scanout_strong = false;
-	bool bo_layout_ready = false;
-	uint32_t size_align = 1;
-	int err = 0;
-
-	auto drv = gbm_mesa_get_or_init_driver(bo->drv, false);
+	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+	auto drv = gbm_mesa_get_or_init_driver(bo->drv);
 	if (drv == nullptr) {
 		drv_loge("Failed to init gbm driver");
 		return -EINVAL;
@@ -320,49 +480,28 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 
 	auto wr = drv->wrapper;
 
+	GbmMesaView view;
+	int err = backing_view(*drv, bo, nullptr, &view);
+	if (err) {
+		drv_loge("Invalid buffer layout for format %#x %ux%u", format, width, height);
+		return err;
+	}
 	struct alloc_args alloc_args = {
 		.gbm = drv->gbm_dev,
-		.width = width,
-		.height = height,
-		.drm_format = wr->get_gbm_format(format) ? format : 0,
-		.force_linear = (use_flags & BO_USE_SW_MASK) != 0,
-		.needs_map_stride = (use_flags & BO_USE_SW_MASK) != 0,
+		.width = view.width,
+		.height = view.height,
+		.drm_format = view.format,
 		.use_scanout = (use_flags & BO_USE_SCANOUT) != 0,
+		.force_linear = view.packed || (use_flags & BO_USE_SW_MASK) != 0,
+		// Both Android plane layouts and native R8 use the storage pitch.
+		.needs_map_stride = view.format != DRM_FORMAT_R8 && (use_flags & BO_USE_SW_MASK),
 	};
-
-	if (alloc_args.drm_format == 0) {
-		/* Always use linear for spoofed format allocations. */
-		drv_bo_from_format(bo, alloc_args.width, alloc_args.height, format);
-		bo_layout_ready = true;
-		bo->meta.total_size = ALIGN(bo->meta.total_size, size_align);
-		alloc_args.drm_format = DRM_FORMAT_R8;
-		alloc_args.width = bo->meta.total_size;
-		alloc_args.height = 1;
-		alloc_args.force_linear = true;
-
-		drv_logv("Unable to allocate 0x%08x format, allocate as 1D buffer", format);
-	}
-
-	if (alloc_args.drm_format == DRM_FORMAT_R8 && alloc_args.height == 1) {
-		/* Some mesa drivers may not support 1D allocations.
-		 * Use 2D texture with 4096 width instead.
-		 */
-		alloc_args.height = DIV_ROUND_UP(alloc_args.width, 4096);
-		alloc_args.width = 4096;
-		drv_logv("Allocate 1D buffer as %dx%d R8 2D texture", alloc_args.width,
-			 alloc_args.height);
-	}
-
-	if (format == DRM_FORMAT_YVU420_ANDROID) {
-		alloc_args.width /= 2;
-		alloc_args.height += height / 2;
-		alloc_args.width = ALIGN(alloc_args.width, 512);
-		bo->meta.num_planes = drv_num_planes_from_format(DRM_FORMAT_R8);
-	}
 
 	err = wr->alloc(&alloc_args);
 
-	if (err && !scanout_strong) {
+	// With scarce contiguous memory, ARM drivers may still allocate a
+	// composition buffer once the scanout constraint is dropped.
+	if (err && alloc_args.use_scanout) {
 		drv_loge("Failed to allocate for scanout, trying non-scanout");
 		alloc_args.use_scanout = false;
 		err = wr->alloc(&alloc_args);
@@ -373,24 +512,47 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 		return err;
 	}
 
-	if (!bo_layout_ready)
-		drv_bo_from_format(bo, alloc_args.out_stride, alloc_args.height, (format == DRM_FORMAT_YVU420_ANDROID) ? DRM_FORMAT_R8 : format);
+	// Packed logical planes are contiguous across physical R8 rows. Padding
+	// between those rows cannot be represented by the Android plane layout.
+	if (view.packed &&
+	    (alloc_args.out_stride < view.width || (view.height > 1 && alloc_args.out_stride != view.width))) {
+		close(alloc_args.out_fd);
+		drv_loge("Unexpected packed R8 pitch %u (expected %u)", alloc_args.out_stride,
+			 view.width);
+		return -EINVAL;
+	}
+	if (!view.has_logical_planes)
+		drv_bo_from_format(bo, alloc_args.out_stride, alloc_args.height, format);
 
 	drv_logv("Allocated: %dx%d, stride: %d, map_stride: %d", width, height,
 		 alloc_args.out_stride, alloc_args.out_map_stride);
 
-	auto priv = new GbmMesaBoPriv();
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		priv->fds[plane] = UniqueFd(alloc_args.out_fd);
+	auto priv = std::make_unique<GbmMesaBoPriv>();
+	priv->fds[0] = UniqueFd(alloc_args.out_fd);
+
+	// AllocationSize includes the last R8 row's padding and any further
+	// driver alignment. Keep the logical per-plane sizes unchanged.
+	err = dma_buf_size(alloc_args.out_fd, &bo->meta.total_size);
+	if (err)
+		return err;
+	if (view.packed && bo->meta.total_size < static_cast<uint64_t>(view.width) * view.height)
+		return -EINVAL;
+
+	// Android sends one descriptor per logical plane over Binder. Duplicate
+	// the backing fd so each plane has independent ownership during cleanup.
+	for (size_t plane = 1; plane < bo->meta.num_planes; plane++) {
+		priv->fds[plane] = UniqueFd(fcntl(alloc_args.out_fd, F_DUPFD_CLOEXEC, 0));
+		if (!priv->fds[plane])
+			return -errno;
 	}
 
 	priv->map_stride = alloc_args.out_map_stride;
 	bo->meta.format_modifier = alloc_args.out_modifier;
 
-	bo->priv = priv;
-	priv->drv = drv;
-
-	gbm_mesa_inode_to_handle(bo);
+	err = gbm_mesa_inode_to_handle(bo, *priv, false);
+	if (err)
+		return err;
+	bo->priv = priv.release();
 
 	return 0;
 }
@@ -401,46 +563,47 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 		drv_loge("%s bo isn't empty", __func__);
 		return -EINVAL;
 	}
-	auto priv = new GbmMesaBoPriv();
-
-	if (data->format == DRM_FORMAT_YVU420_ANDROID) {
-		bo->meta.num_planes = drv_num_planes_from_format(DRM_FORMAT_R8);
-	}
+	auto priv = std::make_unique<GbmMesaBoPriv>();
 	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		priv->fds[plane] = UniqueFd(dup(data->fds[plane]));
+		priv->fds[plane] = UniqueFd(fcntl(data->fds[plane], F_DUPFD_CLOEXEC, 0));
+		if (!priv->fds[plane])
+			return -errno;
 	}
 
-	if (data->use_flags & BO_USE_SW_MASK) {
-		// Mapping require importing by gbm_mesa
-		auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
-		auto wr = drv->wrapper;
-
-		uint32_t s_format = data->format;
-		int s_height = data->height;
-		int s_width = data->width;
-		if (wr->get_gbm_format(s_format) == 0) {
-			s_width = bo->meta.total_size;
-			s_height = 1;
-			s_format = DRM_FORMAT_R8;
+	const bool cpu_visible = (data->use_flags & BO_USE_SW_MASK) != 0;
+	int err = gbm_mesa_inode_to_handle(bo, *priv, cpu_visible);
+	if (err)
+		return err;
+	if (cpu_visible) {
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+		auto drv = gbm_mesa_get_or_init_driver(bo->drv);
+		if (!drv)
+			return -ENODEV;
+		GbmMesaView view;
+		err = backing_view(*drv, bo, data, &view);
+		if (err) {
+			drv_loge("Invalid imported layout for format %#x %ux%u", data->format,
+				 data->width, data->height);
+			return err;
 		}
-		if (s_format == DRM_FORMAT_YVU420_ANDROID) {
-			s_width /= 2;
-			s_height += data->height / 2;
-			s_width = ALIGN(s_width, 512);
+		const uint32_t pitch = view.packed ? view.width : data->strides[0];
+		struct gbm_bo *image = drv->wrapper->import(drv->gbm_dev, data->fds[0], view.width,
+							    view.height, pitch, data->format_modifier,
+							    view.format);
+		if (!image) {
+			drv_loge("Could not import format %#x as %#x %ux%u, pitch %u",
+				 data->format, view.format, view.width, view.height, pitch);
+			return -EINVAL;
 		}
-		priv->drv = drv;
-		priv->gbm_bo = wr->import(drv->gbm_dev, data->fds[0], s_width, s_height,
-					  data->strides[0], data->format_modifier, s_format);
+		priv->image = std::make_shared<GbmMesaImage>(drv, image, view, data->format_modifier);
 	}
 
-	bo->priv = priv;
-
-	gbm_mesa_inode_to_handle(bo);
+	bo->priv = priv.release();
 
 	return 0;
 }
 
-int gbm_mesa_bo_destroy(struct bo *bo)
+int gbm_mesa_bo_release(struct bo *bo)
 {
 	if (bo->priv) {
 		delete (GbmMesaBoPriv *)(bo->priv);
@@ -454,47 +617,123 @@ int gbm_mesa_bo_get_plane_fd(struct bo *bo, size_t plane)
 	return dup(((GbmMesaBoPriv *)bo->priv)->fds[plane].Get());
 }
 
+// Packed views start at byte zero. The wrapper cannot describe a nonzero
+// native offset or guarantee the pitch of a partial R8 row on older images.
+static bool can_map_via_mesa(const struct bo *bo, const GbmMesaView &view)
+{
+	if (view.packed)
+		return true;
+	if (bo->meta.offsets[0])
+		return false;
+	return view.format != DRM_FORMAT_R8 || view.width == bo->meta.strides[0];
+}
+
+bool gbm_mesa_bo_can_share_mapping(const struct bo *bo, const struct vma *vma)
+{
+	const auto &image = static_cast<const GbmMesaBoPriv *>(bo->priv)->image;
+	const auto &mapping = *static_cast<const GbmMesaMapping *>(vma->priv);
+	const auto &mapped = *mapping.image;
+	// An alias must satisfy the same constraints as a fresh map.
+	return image && (mapping.direct_fd || can_map_via_mesa(bo, image->view)) &&
+	       image->modifier == mapped.modifier && image->view.format == mapped.view.format &&
+	       image->view.packed == mapped.view.packed && image->view.width == mapped.view.width &&
+	       image->view.height == mapped.view.height && bo->meta.strides[0] == vma->map_strides[0];
+}
+
+static int sync_dma_buf(int fd, uint32_t flags, uint64_t phase)
+{
+	struct dma_buf_sync sync = { .flags = phase };
+	if (flags & BO_MAP_READ)
+		sync.flags |= DMA_BUF_SYNC_READ;
+	if (flags & BO_MAP_WRITE)
+		sync.flags |= DMA_BUF_SYNC_WRITE;
+	int ret;
+	do {
+		ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+	} while (ret && (errno == EINTR || errno == EAGAIN));
+	return ret ? -errno : 0;
+}
+
+int gbm_mesa_bo_sync_mapped(struct vma *vma)
+{
+	const auto &mapping = *static_cast<const GbmMesaMapping *>(vma->priv);
+	if (!mapping.direct_fd)
+		return 0;
+
+	// Flush and reread leave the pointer valid for continued CPU access.
+	const int fd = mapping.direct_fd.Get();
+	int ret = sync_dma_buf(fd, vma->map_flags, DMA_BUF_SYNC_END);
+	return ret ? ret : sync_dma_buf(fd, vma->map_flags, DMA_BUF_SYNC_START);
+}
+
+// A linear R8 plane can be mapped in place even when Mesa stages it with
+// longer rows. Keep the dma-buf open until the last alias ends CPU access.
+static void *map_linear_r8(int fd, size_t length, uint32_t flags, GbmMesaMapping *mapping)
+{
+	UniqueFd owned(fcntl(fd, F_DUPFD_CLOEXEC, 0));
+	if (!owned)
+		return MAP_FAILED;
+	void *addr = mmap(nullptr, length, drv_get_prot(flags), MAP_SHARED, fd, 0);
+	if (addr == MAP_FAILED)
+		return MAP_FAILED;
+
+	struct pollfd pfd = {};
+	pfd.fd = fd;
+	pfd.events = (flags & BO_MAP_WRITE) ? POLLOUT : POLLIN;
+	int ret;
+	do {
+		ret = poll(&pfd, 1, -1);
+	} while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+	if (ret <= 0 || !(pfd.events & pfd.revents) || sync_dma_buf(fd, flags, DMA_BUF_SYNC_START)) {
+		munmap(addr, length);
+		return MAP_FAILED;
+	}
+	mapping->direct_fd = std::move(owned);
+	return addr;
+}
+
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, size_t plane, uint32_t map_flags)
 {
-	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
-	auto wr = drv->wrapper;
-
-	vma->length = bo->meta.total_size;
-
 	auto priv = (GbmMesaBoPriv *)bo->priv;
-	assert(priv->gbm_bo != nullptr);
+	if (!priv->image)
+		return MAP_FAILED;
 
+	vma->length = bo->meta.total_size + bo->meta.offsets[0];
+	std::unique_ptr<GbmMesaMapping> mapping(new (std::nothrow) GbmMesaMapping{priv->image});
+	if (!mapping)
+		return MAP_FAILED;
+	const auto &image = *mapping->image;
 	void *buf = MAP_FAILED;
+	if (image.view.format == DRM_FORMAT_R8 && !image.view.packed &&
+	    image.modifier == DRM_FORMAT_MOD_LINEAR)
+		buf = map_linear_r8(priv->fds[0].Get(), vma->length, map_flags, mapping.get());
 
-	uint32_t s_format = bo->meta.format;
-	int s_width = bo->meta.width;
-	int s_height = bo->meta.height;
-	if (wr->get_gbm_format(s_format) == 0) {
-		s_width = bo->meta.total_size;
-		s_height = 1;
+	// Some exporters only support mapping through Mesa.
+	if (buf == MAP_FAILED && can_map_via_mesa(bo, image.view)) {
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+		image.drv->wrapper->map(image.bo, image.view.width, image.view.height, &buf,
+				       &mapping->cookie);
 	}
-	if (s_format == DRM_FORMAT_YVU420_ANDROID) {
-		s_width /= 2;
-		s_height += bo->meta.height / 2;
-		s_width = ALIGN(s_width, 512);
-	}
-
-	wr->map(priv->gbm_bo, s_width, s_height, &buf, &vma->priv);
+	if (buf != MAP_FAILED)
+		vma->priv = mapping.release();
 
 	return buf;
 }
 
-int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma)
+int gbm_mesa_bo_unmap(struct bo *, struct vma *vma)
 {
-	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
-	auto wr = drv->wrapper;
-
-	auto priv = (GbmMesaBoPriv *)bo->priv;
-	assert(priv->gbm_bo != nullptr);
-	assert(vma->priv != nullptr);
-	if (priv->gbm_bo && vma->priv)
-		wr->unmap(priv->gbm_bo, vma->priv);
+	// The final caller can be a different import, or an object whose
+	// bo_release already ran. Always use the original image and its cookie.
+	std::unique_ptr<GbmMesaMapping> mapping(static_cast<GbmMesaMapping *>(vma->priv));
 	vma->priv = nullptr;
+	if (mapping->direct_fd) {
+		int ret = sync_dma_buf(mapping->direct_fd.Get(), vma->map_flags, DMA_BUF_SYNC_END);
+		if (ret)
+			drv_loge("Failed to end dma-buf CPU access: %s", strerror(-ret));
+		return munmap(vma->addr, vma->length);
+	}
+	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+	mapping->image->drv->wrapper->unmap(mapping->image->bo, mapping->cookie);
 	return 0;
 }
 

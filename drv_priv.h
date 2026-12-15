@@ -103,6 +103,10 @@ struct backend {
 	int (*resource_info)(struct bo *bo, uint32_t strides[DRV_MAX_PLANES],
 			     uint32_t offsets[DRV_MAX_PLANES], uint64_t *format_modifier);
 	uint32_t (*get_max_texture_2d_size)(struct driver *drv);
+	/* A shared handle can be imported with incompatible CPU views. */
+	bool (*bo_can_share_mapping)(const struct bo *bo, const struct vma *vma);
+	/* Explicit flush/reread between a synchronizing map and unmap. */
+	int (*bo_sync_mapped)(struct vma *vma);
 };
 
 // clang-format off

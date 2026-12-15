@@ -473,6 +473,14 @@ destroy_bo:
 	return NULL;
 }
 
+static bool can_share_mapping(const struct bo *bo, size_t plane, uint32_t flags,
+			      const struct vma *vma)
+{
+	const struct backend *backend = bo->drv->backend;
+	return vma->handle == bo->handles[plane].u32 && vma->map_flags == flags &&
+	       (!backend->bo_can_share_mapping || backend->bo_can_share_mapping(bo, vma));
+}
+
 void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags,
 		 struct mapping **map_data, size_t plane)
 {
@@ -499,8 +507,7 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 
 	for (i = 0; i < drv_array_size(drv->mappings); i++) {
 		struct mapping *prior = (struct mapping *)drv_array_at_idx(drv->mappings, i);
-		if (prior->vma->handle != bo->handles[plane].u32 ||
-		    prior->vma->map_flags != map_flags)
+		if (!can_share_mapping(bo, plane, map_flags, prior->vma))
 			continue;
 
 		if (rect->x != prior->rect.x || rect->y != prior->rect.y ||
@@ -514,8 +521,7 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 
 	for (i = 0; i < drv_array_size(drv->mappings); i++) {
 		struct mapping *prior = (struct mapping *)drv_array_at_idx(drv->mappings, i);
-		if (prior->vma->handle != bo->handles[plane].u32 ||
-		    prior->vma->map_flags != map_flags)
+		if (!can_share_mapping(bo, plane, map_flags, prior->vma))
 			continue;
 
 		prior->vma->refcount++;
@@ -547,7 +553,8 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 success:
 	*map_data = drv_array_append(drv->mappings, &mapping);
 exact_match:
-	drv_bo_invalidate(bo, *map_data);
+	if (drv->backend->bo_invalidate)
+		drv->backend->bo_invalidate(bo, *map_data);
 	addr = (uint8_t *)((*map_data)->vma->addr);
 	addr += drv_bo_get_plane_offset(bo, plane);
 	pthread_mutex_unlock(&drv->mappings_lock);
@@ -593,6 +600,8 @@ int drv_bo_invalidate(struct bo *bo, struct mapping *mapping)
 
 	if (bo->drv->backend->bo_invalidate)
 		ret = bo->drv->backend->bo_invalidate(bo, mapping);
+	else if (bo->drv->backend->bo_sync_mapped)
+		ret = bo->drv->backend->bo_sync_mapped(mapping->vma);
 
 	return ret;
 }
@@ -608,6 +617,8 @@ int drv_bo_flush(struct bo *bo, struct mapping *mapping)
 
 	if (bo->drv->backend->bo_flush)
 		ret = bo->drv->backend->bo_flush(bo, mapping);
+	else if (bo->drv->backend->bo_sync_mapped)
+		ret = bo->drv->backend->bo_sync_mapped(mapping->vma);
 
 	return ret;
 }
