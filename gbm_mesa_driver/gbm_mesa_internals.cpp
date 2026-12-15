@@ -144,6 +144,7 @@ struct GbmMesaDriver {
 	void *dl_handle = nullptr;
 
 	UniqueFd gbm_node_fd;
+	uint32_t yuv_plane_alignment = 1;
 };
 
 struct GbmMesaDriverPriv {
@@ -232,12 +233,16 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 		gbm_mesa_drv->gbm_node_fd = UniqueFd(open(path, O_RDWR | O_CLOEXEC));
 	}
 
-	if (!gbm_mesa_drv->gbm_node_fd) {
+	std::string name;
+	if (gbm_mesa_drv->gbm_node_fd) {
+		name = drm_driver_name(gbm_mesa_drv->gbm_node_fd.Get());
+	} else {
 		open_drm_dev(false, [&](int fd, bool, std::string driver) {
 			if (gbm_mesa_drv->gbm_node_fd)
 				return false;
 
 			drv_logi("Found GPU %s\n", driver.c_str());
+			name = std::move(driver);
 			gbm_mesa_drv->gbm_node_fd = UniqueFd(fd);
 			return true;
 		});
@@ -247,6 +252,10 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 		drv_loge("Unable to find or open DRM node");
 		return nullptr;
 	}
+
+	// Turnip validates the byte pitch of each imported linear plane.
+	if (name == "msm" || name == "msm_drm")
+		gbm_mesa_drv->yuv_plane_alignment = 64;
 
 	gbm_mesa_drv->dl_handle = dlopen(GBM_WRAPPER_NAME, RTLD_NOW);
 	if (gbm_mesa_drv->dl_handle == nullptr) {
@@ -394,7 +403,7 @@ static int packed_span(const struct bo *bo, const uint32_t *strides, const uint3
 }
 
 // Only allocation chooses plane pitches. Imported layouts belong to their producer.
-static uint32_t packed_stride(const struct bo *bo)
+static uint32_t packed_stride(const GbmMesaDriver &drv, const struct bo *bo)
 {
 	const auto &meta = bo->meta;
 	uint32_t stride = drv_stride_from_format(meta.format, meta.width, 0);
@@ -402,7 +411,13 @@ static uint32_t packed_stride(const struct bo *bo)
 		return stride;
 
 	// An odd-width interleaved chroma row still needs its last complete pair.
-	return std::max(stride, drv_stride_from_format(meta.format, meta.width, 1));
+	stride = std::max(stride, drv_stride_from_format(meta.format, meta.width, 1));
+	if (!(meta.use_flags & (BO_USE_TEXTURE | BO_USE_SCANOUT)) || drv.yuv_plane_alignment == 1)
+		return stride;
+
+	// The YV12 chroma pitch is half the luma pitch. NV12 and NV21 share a pitch.
+	const uint32_t alignment = drv.yuv_plane_alignment * (meta.num_planes == 3 ? 2 : 1);
+	return ALIGN(stride, alignment);
 }
 
 static int backing_view(const GbmMesaDriver &drv, struct bo *bo,
@@ -449,7 +464,7 @@ static int backing_view(const GbmMesaDriver &drv, struct bo *bo,
 	}
 	if (logical) {
 		if (!data)
-			drv_bo_from_format(bo, packed_stride(bo), height, format);
+			drv_bo_from_format(bo, packed_stride(drv, bo), height, format);
 		int err = packed_span(bo, data ? data->strides : bo->meta.strides,
 				      data ? data->offsets : bo->meta.offsets, capacity, &bytes);
 		if (err)
