@@ -427,14 +427,19 @@ int32_t cros_gralloc_driver::release(buffer_handle_t handle)
 		return -EINVAL;
 	}
 
-	auto buffer = get_buffer(hnd);
-	if (!buffer) {
+	auto info = get_handle_info(hnd);
+	if (!info) {
 		ALOGE("Invalid reference (release() called on unregistered handle).");
 		return -EINVAL;
 	}
 
-	if (!--handles_[hnd].refcount)
+	auto buffer = info->buffer;
+	if (!--info->refcount) {
+		// Nested locks hold just one mapping reference per imported handle.
+		if (info->lock.count && buffer->release_mapping(info->lock))
+			ALOGE("Failed to release mapping on final handle release.");
 		handles_.erase(hnd);
+	}
 
 	if (buffer->decrease_refcount() == 0) {
 		buffers_.erase(buffer->get_id());
@@ -459,13 +464,13 @@ int32_t cros_gralloc_driver::lock(buffer_handle_t handle, int32_t acquire_fence,
 		return -EINVAL;
 	}
 
-	auto buffer = get_buffer(hnd);
-	if (!buffer) {
+	auto info = get_handle_info(hnd);
+	if (!info) {
 		ALOGE("Invalid reference (lock() called on unregistered handle).");
 		return -EINVAL;
 	}
 
-	return buffer->lock(rect, map_flags, addr);
+	return info->buffer->lock(info->lock, rect, map_flags, addr);
 }
 
 int32_t cros_gralloc_driver::unlock(buffer_handle_t handle, int32_t *release_fence)
@@ -478,8 +483,8 @@ int32_t cros_gralloc_driver::unlock(buffer_handle_t handle, int32_t *release_fen
 		return -EINVAL;
 	}
 
-	auto buffer = get_buffer(hnd);
-	if (!buffer) {
+	auto info = get_handle_info(hnd);
+	if (!info) {
 		ALOGE("Invalid reference (unlock() called on unregistered handle).");
 		return -EINVAL;
 	}
@@ -491,7 +496,7 @@ int32_t cros_gralloc_driver::unlock(buffer_handle_t handle, int32_t *release_fen
 	 * waiting on a fence."
 	 */
 	*release_fence = -1;
-	return buffer->unlock();
+	return info->buffer->unlock(info->lock);
 }
 
 int32_t cros_gralloc_driver::invalidate(buffer_handle_t handle)
@@ -504,13 +509,13 @@ int32_t cros_gralloc_driver::invalidate(buffer_handle_t handle)
 		return -EINVAL;
 	}
 
-	auto buffer = get_buffer(hnd);
-	if (!buffer) {
+	auto info = get_handle_info(hnd);
+	if (!info) {
 		ALOGE("Invalid reference (invalidate() called on unregistered handle).");
 		return -EINVAL;
 	}
 
-	return buffer->invalidate();
+	return info->buffer->invalidate(info->lock);
 }
 
 int32_t cros_gralloc_driver::flush(buffer_handle_t handle, int32_t *release_fence)
@@ -523,8 +528,8 @@ int32_t cros_gralloc_driver::flush(buffer_handle_t handle, int32_t *release_fenc
 		return -EINVAL;
 	}
 
-	auto buffer = get_buffer(hnd);
-	if (!buffer) {
+	auto info = get_handle_info(hnd);
+	if (!info) {
 		ALOGE("Invalid reference (flush() called on unregistered handle).");
 		return -EINVAL;
 	}
@@ -536,7 +541,7 @@ int32_t cros_gralloc_driver::flush(buffer_handle_t handle, int32_t *release_fenc
 	 * waiting on a fence."
 	 */
 	*release_fence = -1;
-	return buffer->flush();
+	return info->buffer->flush(info->lock);
 }
 
 int32_t cros_gralloc_driver::get_backing_store(buffer_handle_t handle, uint64_t *out_store)
@@ -612,13 +617,18 @@ uint32_t cros_gralloc_driver::get_resolved_drm_format(uint32_t drm_format, uint6
 	return resolved_format;
 }
 
-cros_gralloc_buffer *cros_gralloc_driver::get_buffer(cros_gralloc_handle_t hnd)
+cros_gralloc_driver::cros_gralloc_imported_handle_info *
+cros_gralloc_driver::get_handle_info(cros_gralloc_handle_t hnd)
 {
 	/* Assumes driver mutex is held. */
-	if (handles_.count(hnd))
-		return handles_[hnd].buffer;
+	auto it = handles_.find(hnd);
+	return it != handles_.end() ? &it->second : nullptr;
+}
 
-	return nullptr;
+cros_gralloc_buffer *cros_gralloc_driver::get_buffer(cros_gralloc_handle_t hnd)
+{
+	auto info = get_handle_info(hnd);
+	return info ? info->buffer : nullptr;
 }
 
 void cros_gralloc_driver::with_buffer(cros_gralloc_handle_t hnd,

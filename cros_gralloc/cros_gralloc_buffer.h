@@ -36,14 +36,21 @@ class cros_gralloc_buffer
 	int32_t increase_refcount();
 	int32_t decrease_refcount();
 
-	int32_t lock(const struct rectangle *rect, uint32_t map_flags,
+	// Distinct imports of one buffer can be locked with different CPU usages.
+	struct lock_state {
+		struct mapping *map_data = nullptr;
+		int32_t count = 0;
+	};
+
+	int32_t lock(lock_state &state, const struct rectangle *rect, uint32_t map_flags,
 		     uint8_t *addr[DRV_MAX_PLANES]);
-	int32_t unlock();
+	int32_t unlock(lock_state &state);
+	int32_t release_mapping(lock_state &state);
 	int32_t resource_info(uint32_t strides[DRV_MAX_PLANES], uint32_t offsets[DRV_MAX_PLANES],
 			      uint64_t *format_modifier);
 
-	int32_t invalidate();
-	int32_t flush();
+	int32_t invalidate(const lock_state &state);
+	int32_t flush(const lock_state &state);
 
 	int32_t get_reserved_region(void **reserved_region_addr,
 				    uint64_t *reserved_region_size) const;
@@ -60,9 +67,6 @@ class cros_gralloc_buffer
 	struct cros_gralloc_handle *hnd_;
 
 	int32_t refcount_ = 1;
-	int32_t lockcount_ = 0;
-
-	struct mapping *lock_data_[DRV_MAX_PLANES];
 
 	/* Optional additional shared memory region attached to some gralloc buffers. */
 	mutable void *reserved_region_addr_ = nullptr;

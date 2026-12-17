@@ -78,7 +78,10 @@ class cros_gralloc_driver
 
 		/* The handle's refcount as a handle can be imported multiple times.*/
 		int32_t refcount = 1;
+		cros_gralloc_buffer::lock_state lock = {};
 	};
+
+	cros_gralloc_imported_handle_info *get_handle_info(cros_gralloc_handle_t hnd);
 
 	std::mutex mutex_;
 	std::unordered_map<uint32_t, std::unique_ptr<cros_gralloc_buffer>> buffers_;

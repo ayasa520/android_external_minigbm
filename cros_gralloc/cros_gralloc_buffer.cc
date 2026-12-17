@@ -41,8 +41,6 @@ cros_gralloc_buffer::cros_gralloc_buffer(struct bo *acquire_bo,
 {
 	assert(bo_);
 	assert(hnd_);
-	for (uint32_t plane = 0; plane < DRV_MAX_PLANES; plane++)
-		lock_data_[plane] = nullptr;
 }
 
 cros_gralloc_buffer::~cros_gralloc_buffer()
@@ -126,8 +124,8 @@ int32_t cros_gralloc_buffer::decrease_refcount()
 	return --refcount_;
 }
 
-int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_flags,
-				  uint8_t *addr[DRV_MAX_PLANES])
+int32_t cros_gralloc_buffer::lock(lock_state &state, const struct rectangle *rect,
+				  uint32_t map_flags, uint8_t *addr[DRV_MAX_PLANES])
 {
 	void *vaddr = nullptr;
 
@@ -147,11 +145,11 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 		// in-place lock, even when the other formats also have one row.
 		if (hnd_->droid_format == HAL_PIXEL_FORMAT_BLOB)
 			map_flags |= BO_MAP_IN_PLACE;
-		if (lock_data_[0]) {
-			// Nested locks share the original mapping and its access permissions.
-			if (map_flags & ~lock_data_[0]->vma->map_flags)
+		if (state.map_data) {
+			// A nested lock cannot expand the permissions of this handle's mapping.
+			if (map_flags & ~state.map_data->vma->map_flags)
 				return -EINVAL;
-			int ret = drv_bo_relock(bo_, lock_data_[0]);
+			int ret = drv_bo_relock(bo_, state.map_data);
 			if (ret)
 				return ret;
 		} else {
@@ -166,7 +164,7 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 				r.height = drv_bo_get_height(bo_);
 			}
 
-			if (drv_bo_map(bo_, &r, map_flags, &lock_data_[0], 0) == MAP_FAILED) {
+			if (drv_bo_map(bo_, &r, map_flags, &state.map_data, 0) == MAP_FAILED) {
 				ALOGE("Mapping failed.");
 				return -EFAULT;
 			}
@@ -175,29 +173,34 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 		// drv_bo_map returns a pointer to plane zero, which can itself start
 		// at a nonzero offset. Apply all plane offsets to the mapping base
 		// below so the first and subsequent locks return identical addresses.
-		vaddr = lock_data_[0]->vma->addr;
+		vaddr = state.map_data->vma->addr;
 	}
 
 	for (uint32_t plane = 0; plane < hnd_->num_planes; plane++)
 		addr[plane] = static_cast<uint8_t *>(vaddr) + drv_bo_get_plane_offset(bo_, plane);
 
-	lockcount_++;
+	state.count++;
 	return 0;
 }
 
-int32_t cros_gralloc_buffer::unlock()
+int32_t cros_gralloc_buffer::unlock(lock_state &state)
 {
-	if (lockcount_ <= 0) {
+	if (state.count <= 0) {
 		ALOGE("Buffer was not locked.");
 		return -EINVAL;
 	}
 
-	if (--lockcount_ || !lock_data_[0])
+	if (--state.count)
 		return 0;
 
-	int ret = drv_bo_flush_or_unmap(bo_, lock_data_[0]);
-	lock_data_[0] = nullptr;
-	return ret;
+	return release_mapping(state);
+}
+
+int32_t cros_gralloc_buffer::release_mapping(lock_state &state)
+{
+	auto mapping = state.map_data;
+	state = {};
+	return mapping ? drv_bo_flush_or_unmap(bo_, mapping) : 0;
 }
 
 int32_t cros_gralloc_buffer::resource_info(uint32_t strides[DRV_MAX_PLANES],
@@ -207,28 +210,28 @@ int32_t cros_gralloc_buffer::resource_info(uint32_t strides[DRV_MAX_PLANES],
 	return drv_resource_info(bo_, strides, offsets, format_modifier);
 }
 
-int32_t cros_gralloc_buffer::invalidate()
+int32_t cros_gralloc_buffer::invalidate(const lock_state &state)
 {
-	if (lockcount_ <= 0) {
+	if (state.count <= 0) {
 		ALOGE("Buffer was not locked.");
 		return -EINVAL;
 	}
 
-	if (lock_data_[0])
-		return drv_bo_invalidate(bo_, lock_data_[0]);
+	if (state.map_data)
+		return drv_bo_invalidate(bo_, state.map_data);
 
 	return 0;
 }
 
-int32_t cros_gralloc_buffer::flush()
+int32_t cros_gralloc_buffer::flush(const lock_state &state)
 {
-	if (lockcount_ <= 0) {
+	if (state.count <= 0) {
 		ALOGE("Buffer was not locked.");
 		return -EINVAL;
 	}
 
-	if (lock_data_[0])
-		return drv_bo_flush(bo_, lock_data_[0]);
+	if (state.map_data)
+		return drv_bo_flush(bo_, state.map_data);
 
 	return 0;
 }
